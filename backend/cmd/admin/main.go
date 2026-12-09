@@ -35,6 +35,7 @@ func envOr(key, def string) string {
 func main() {
 	addr := flag.String("addr", envOr("ADDR", ":8081"), "listen address (env: ADDR)")
 	dbPath := flag.String("db", envOr("DB_PATH", "/data/planning-poker.db"), "sqlite database path (env: DB_PATH)")
+	dbURL := flag.String("database-url", envOr("DATABASE_URL", ""), "PostgreSQL URL (postgres://...). Empty = use the SQLite file at -db. The password can come from PGPASSWORD (env: DATABASE_URL)")
 	basicAuth := flag.String("basic-auth", envOr("ADMIN_BASIC_AUTH", ""), "user:pass for HTTP Basic Auth. Empty = disabled (env: ADMIN_BASIC_AUTH)")
 	logFormat := flag.String("log-format", envOr("LOG_FORMAT", "text"), "log format: text | json (env: LOG_FORMAT)")
 	flag.Parse()
@@ -61,7 +62,15 @@ func main() {
 		}
 	}()
 
-	s, err := store.Open(*dbPath)
+	target := *dbPath
+	if *dbURL != "" {
+		if !store.IsPostgresURL(*dbURL) {
+			slog.Error("DATABASE_URL must start with postgres:// or postgresql://")
+			os.Exit(1)
+		}
+		target = *dbURL
+	}
+	s, err := store.Open(target)
 	if err != nil {
 		slog.Error("store open", "err", err)
 		os.Exit(1)

@@ -55,6 +55,7 @@ docker compose -f docker-compose.prod.yml up --build -d
 |------|----------|------|
 | `ADDR` | `:8080` | リッスンアドレス |
 | `DB_PATH` | `/data/planning-poker.db` (prod) / `planning-poker.db` (dev) | SQLite ファイルパス |
+| `DATABASE_URL` | (空) | PostgreSQL の接続 URL（`postgres://user@host:5432/db?sslmode=require`、複数ホストと `target_session_attrs` も可）。空なら `DB_PATH` の SQLite を使う。パスワードは `PGPASSWORD` で渡せる |
 | `ALLOWED_ORIGINS` | なし（= 全許可・dev 用） | WebSocket 許可オリジン。カンマ区切り。例: `planning-poker.example.com` |
 | `COOKIE_SECURE` | `false`（dev）/ `true`（prod Dockerfile） | HTTPS 下でのみ Cookie を送信させる |
 | `LOG_FORMAT` | `text` | `json` にすると構造化ログ |
