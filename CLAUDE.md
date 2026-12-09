@@ -23,8 +23,8 @@ docker compose -f docker-compose.prod.yml up --build   # everything on :8080
 Inside containers / on host:
 
 - Frontend: `npm run dev` | `npm run build` (runs `tsc -b && vite build`) | `npm run lint` | `npm run preview`
-- Backend: `go run ./cmd/server` (flags: `-addr`, `-db`, `-allowed-origins`, `-cookie-secure`, `-log-format`; all mirror env vars `ADDR`, `DB_PATH`, `ALLOWED_ORIGINS`, `COOKIE_SECURE`, `LOG_FORMAT`)
-- There is no Go test suite yet (`go test ./...` is a no-op).
+- Backend: `go run ./cmd/server` (flags: `-addr`, `-db`, `-database-url`, `-allowed-origins`, `-cookie-secure`, `-log-format`; all mirror env vars `ADDR`, `DB_PATH`, `DATABASE_URL`, `ALLOWED_ORIGINS`, `COOKIE_SECURE`, `LOG_FORMAT`)
+- Tests: `go test ./...` (store tests on SQLite). The same tests on PostgreSQL: start a throwaway server (`docker run -d --rm -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5433:5432 postgres:17`) and run `TEST_DB=postgres TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5433/postgres?sslmode=disable' go test ./...` — each test creates and drops its own database. CI runs both.
 
 Production build note: the prod multi-stage Dockerfile copies `frontend/dist/` into `backend/webassets/dist/` before `go build`. The committed `backend/webassets/dist/index.html` is a placeholder — never ship it; it only exists so `//go:embed` compiles during dev.
 
@@ -38,7 +38,7 @@ Two-tier: Go backend (chi + coder/websocket + modernc.org/sqlite pure-Go driver)
 - `internal/api/` — HTTP (`rest.go`: `POST /api/rooms`, `GET /api/rooms/{code}`, `POST /api/rooms/{code}/join`, `GET /healthz`), WebSocket (`ws.go`: `GET /ws/{code}`), and SPA fallback (`static.go`). Never intercepts `/api/` or `/ws/` paths when serving static assets.
 - `internal/hub/hub.go` — **in-memory** per-room connection registry. Holds `conns` (connID → Client) and `byParticipant` (a participant may have multiple tabs open). Owns broadcast fan-out, auto-reveal logic, and offline-grace timers. **All real-time state lives here; SQLite only stores durable facts.**
 - `internal/room/` — pure logic: card validation (`cards.go`: fixed Fibonacci deck), stats (`stats.go`: average over numeric cards only, distribution over all), 6-char ambiguity-free room code generator (`code.go`), and the `ThrowBuffer` (`throws.go`).
-- `internal/store/` — SQLite access. Schema embedded via `//go:embed migrations.sql` and executed idempotently on `Open`. Three tables: `rooms`, `participants`, `votes` (one row per participant — votes are upserted on the `participant_id` primary key, so **the `round_number` column tracks which round the current vote belongs to, not a history**). `AdvanceRound` wipes all votes for the room in a tx.
+- `internal/store/` — SQLite (default) or PostgreSQL access. `Open` takes a file path or a `postgres://` URL (`DATABASE_URL`; the password may come from `PGPASSWORD`). Schema embedded via `//go:embed migrations.sql` / `migrations_postgres.sql` (BIGINT for the ms timestamps) and executed idempotently on `Open` (on PostgreSQL under an advisory lock, because server and admin start together). Queries keep `?` placeholders; `rebind.go` turns them into `$n` on PostgreSQL. Three tables: `rooms`, `participants`, `votes` (one row per participant — votes are upserted on the `participant_id` primary key, so **the `round_number` column tracks which round the current vote belongs to, not a history**). `AdvanceRound` wipes all votes for the room in a tx.
 - `internal/ttl/cleaner.go` — hourly goroutine that deletes rooms idle >7 days (cascades to participants/votes).
 - `webassets/` — `//go:embed all:dist` of the built frontend; served by `api.SPAHandler` with index.html fallback for client-side routing.
 
@@ -69,6 +69,6 @@ Two-tier: Go backend (chi + coder/websocket + modernc.org/sqlite pure-Go driver)
 ### Dev workflow gotchas
 
 - If you change the Go protocol envelope or add a client message type, update all three: `backend/internal/hub/hub.go` (`Envelope`), `backend/internal/api/ws.go` (`wsMsg` + `dispatch`), and `frontend/src/lib/types.ts` + `useRoom.applyMessage`.
-- SQLite connection pool is pinned to `MaxOpenConns(1)` — don't try to parallelize writes; serialization is intentional for WAL + the app's low write rate.
+- PostgreSQL pool is `MaxOpenConns(4)` (shared server). SQLite connection pool is pinned to `MaxOpenConns(1)` — don't try to parallelize writes; serialization is intentional for WAL + the app's low write rate.
 - `go.mod` requires Go 1.26 (the OpenTelemetry modules need it). `modernc.org/sqlite` is pure Go, so `CGO_ENABLED=0` works and the prod image is an `alpine:3.20` scratch-ish runtime.
 - `task.md` (Japanese) holds the canonical product spec and acceptance criteria — consult it when changing game rules (auto-reveal, spectator mode, round reset semantics).

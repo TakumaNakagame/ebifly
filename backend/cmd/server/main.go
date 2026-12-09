@@ -66,6 +66,7 @@ func requestLogger(next http.Handler) http.Handler {
 func main() {
 	addr := flag.String("addr", envOr("ADDR", ":8080"), "listen address (env: ADDR)")
 	dbPath := flag.String("db", envOr("DB_PATH", "planning-poker.db"), "sqlite database path (env: DB_PATH)")
+	dbURL := flag.String("database-url", envOr("DATABASE_URL", ""), "PostgreSQL URL (postgres://...). Empty = use the SQLite file at -db. The password can come from PGPASSWORD (env: DATABASE_URL)")
 	allowedOriginsStr := flag.String(
 		"allowed-origins",
 		envOr("ALLOWED_ORIGINS", ""),
@@ -102,7 +103,15 @@ func main() {
 		slog.Error("tracing setup", "err", err)
 	}
 
-	s, err := store.Open(*dbPath)
+	target := *dbPath
+	if *dbURL != "" {
+		if !store.IsPostgresURL(*dbURL) {
+			slog.Error("DATABASE_URL must start with postgres:// or postgresql://")
+			os.Exit(1)
+		}
+		target = *dbURL
+	}
+	s, err := store.Open(target)
 	if err != nil {
 		slog.Error("store open", "err", err)
 		os.Exit(1)

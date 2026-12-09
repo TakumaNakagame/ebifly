@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/XSAM/otelsql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	_ "modernc.org/sqlite"
@@ -19,13 +20,22 @@ import (
 //go:embed migrations.sql
 var migrationsSQL string
 
+//go:embed migrations_postgres.sql
+var migrationsPostgresSQL string
+
 type Store struct {
-	db *sql.DB
+	db *rdb
 }
 
-func Open(path string) (*Store, error) {
-	db, err := otelsql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
-		otelsql.WithAttributes(attribute.String("db.system.name", "sqlite")),
+// IsPostgresURL reports whether target is a PostgreSQL connection URL
+// (postgres:// or postgresql://) rather than a SQLite file path.
+func IsPostgresURL(target string) bool {
+	return strings.HasPrefix(target, "postgres://") || strings.HasPrefix(target, "postgresql://")
+}
+
+func otelOptions(system string) []otelsql.Option {
+	return []otelsql.Option{
+		otelsql.WithAttributes(attribute.String("db.system.name", system)),
 		otelsql.WithSpanNameFormatter(sqlSpanName),
 		otelsql.WithSpanOptions(otelsql.SpanOptions{
 			DisableErrSkip:       true,
@@ -42,12 +52,24 @@ func Open(path string) (*Store, error) {
 				return trace.SpanContextFromContext(ctx).IsValid()
 			},
 		}),
-	)
+	}
+}
+
+// Open opens the store. target is either a SQLite file path (the default) or
+// a PostgreSQL URL (postgres://...). The password of a PostgreSQL URL may be
+// left out and given in PGPASSWORD instead.
+func Open(target string) (*Store, error) {
+	if IsPostgresURL(target) {
+		return openPostgres(target)
+	}
+	db, err := otelsql.Open("sqlite", target+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		otelOptions("sqlite")...)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(migrationsSQL); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	// Idempotent column-adds for DBs that pre-date a column. SQLite has no
@@ -58,10 +80,50 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE rooms ADD COLUMN admin_note TEXT`,
 	} {
 		if _, err := db.Exec(alter); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			db.Close()
 			return nil, fmt.Errorf("migrate alter: %w", err)
 		}
 	}
-	return &Store{db: db}, nil
+	return &Store{db: &rdb{DB: db}}, nil
+}
+
+// migrateLockKey is the pg_advisory_xact_lock key that serializes schema
+// setup. The server and the admin containers start at the same time and both
+// run the migration; concurrent CREATE TABLE IF NOT EXISTS fails on
+// PostgreSQL with a unique violation in the catalog.
+const migrateLockKey = 0x6562_6966_6c79 // "ebifly"
+
+func openPostgres(dsn string) (*Store, error) {
+	db, err := otelsql.Open("pgx", dsn, otelOptions("postgresql")...)
+	if err != nil {
+		return nil, err
+	}
+	// The shared server has a connection budget per app; the write rate is low.
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := migratePostgres(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return &Store{db: &rdb{DB: db, pg: true}}, nil
+}
+
+func migratePostgres(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(migrateLockKey)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, migrationsPostgresSQL); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // sqlSpanName names database spans "<method> <VERB>", e.g.
